@@ -1,0 +1,12 @@
+.DS_Store
+DerivedData/
+Build/
+xcuserdata/
+
+# Local sticker artwork, previews, and print exports
+/Artwork/
+/Design/
+*.[pP][nN][gG]
+*.[jJ][pP][gG]
+*.[jJ][pP][eE][gG]
+!/StickerPress/Assets.xcassets/AppIcon.appiconset/*.png
