@@ -24,6 +24,7 @@ final class PrintQueue {
     var message: String?
     var width = 48
     var density: PrintDensity = .standard
+    private(set) var orientations: [URL: StickerOrientation] = [:]
     @ObservationIgnored private var scopedURLs: Set<URL> = []
     private let historyDirectory: URL
     private var keys: [URL: String] = [:]
@@ -33,6 +34,13 @@ final class PrintQueue {
     }
 
     var remaining: Set<URL> { Set(files).subtracting(printed) }
+
+    func orientation(of url: URL) -> StickerOrientation { orientations[url] ?? .upright }
+
+    func setOrientation(_ orientation: StickerOrientation, for url: URL) {
+        guard !running else { return }
+        orientations[url] = orientation == .upright ? nil : orientation
+    }
     var targets: Set<URL> { selected.isEmpty ? remaining : selected }
     var includesReprints: Bool { !selected.isDisjoint(with: printed) }
 
@@ -92,6 +100,7 @@ final class PrintQueue {
             scopedURLs.formUnion(acquired)
             keys = updatedKeys
             files = items
+            orientations = orientations.filter { updatedKeys[$0.key] != nil }
             let parents = Set(items.map { $0.deletingLastPathComponent() })
             folder = parents.count == 1 ? parents.first : nil
             printed = finished
@@ -152,12 +161,13 @@ final class PrintQueue {
         message = nil
         let size = width
         let quality = density
+        let turns = orientations
         Task {
             defer { running = false; stopping = false }
             for url in batch {
                 selection = url
                 do {
-                    let raster = try await Task.detached(priority: .userInitiated) { try Raster.load(url, millimeters: size) }.value
+                    let raster = try await Task.detached(priority: .userInitiated) { try Raster.load(url, millimeters: size, orientation: turns[url] ?? .upright) }.value
                     guard !stopping else { return }
                     // Journal before the first byte so an interrupted app cannot silently resend.
                     try record(url, printed: printed.contains(url), pending: true)

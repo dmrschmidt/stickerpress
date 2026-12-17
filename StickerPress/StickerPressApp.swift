@@ -1,3 +1,4 @@
+import PhotosUI
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -15,12 +16,14 @@ struct Desk: View {
     @State private var showingStickers = false
     @State private var confirmingReprint = false
     @State private var importing = false
+    @State private var pickingPhotos = false
+    @State private var photoItems: [PhotosPickerItem] = []
     @State private var targeted = false
     @State private var raster: Raster?
     @State private var previewError: String?
     private var locked: Bool { queue.running || queue.loading }
     private let accent = Color(red: 0.88, green: 0.31, blue: 0.09)
-    struct ProofKey: Hashable { let url: URL?; let width: Int }
+    struct ProofKey: Hashable { let url: URL?; let width: Int; let orientation: StickerOrientation }
 
     var body: some View {
         NavigationStack {
@@ -31,10 +34,21 @@ struct Desk: View {
                         ContentUnavailableView {
                             Label("Add stickers", systemImage: "photo.stack")
                         } description: {
+                            #if os(iOS)
+                            Text("Pick images from your photo library, or open sticker files or a folder.")
+                            #else
                             Text("Drop PNG or JPEG images, or open a sticker folder.")
+                            #endif
                         } actions: {
+                            #if os(iOS)
+                            Button("Photo Library", systemImage: "photo.on.rectangle", action: { pickingPhotos = true })
+                                .buttonStyle(.glassProminent).tint(accent)
+                            Button("Files…", systemImage: "folder", action: { importing = true })
+                                .buttonStyle(.glass)
+                            #else
                             Button("Choose files or folder…", systemImage: "folder", action: { importing = true })
                                 .buttonStyle(.glassProminent).tint(accent)
+                            #endif
                         }
                         Spacer()
                     } else if geometry.size.width >= 700 {
@@ -65,8 +79,15 @@ struct Desk: View {
             .navigationTitle(queue.folder?.lastPathComponent ?? "Sticker Press")
             .toolbar {
                 ToolbarItem {
+                    #if os(iOS)
+                    Menu("Add stickers", systemImage: "plus") {
+                        Button("Photo Library", systemImage: "photo.on.rectangle") { pickingPhotos = true }
+                        Button("Files", systemImage: "folder") { importing = true }
+                    }.disabled(locked)
+                    #else
                     Button("Choose files or folder", systemImage: "folder") { importing = true }
                         .disabled(locked)
+                    #endif
                 }
                 ToolbarItem {
                     if queue.printer.ready {
@@ -110,24 +131,51 @@ struct Desk: View {
             case .failure(let error): if (error as NSError).code != NSUserCancelledError { queue.message = error.localizedDescription }
             }
         }
+        .photosPicker(isPresented: $pickingPhotos, selection: $photoItems, matching: .images,
+                      preferredItemEncoding: .compatible)
+        .onChange(of: photoItems) { _, items in
+            guard !items.isEmpty else { return }
+            photoItems = []
+            Task { await importPhotos(items) }
+        }
         .dropDestination(for: DroppedSticker.self) { items, _ in
             let urls = items.map(\.url).filter(\.isFileURL)
             guard !locked, !urls.isEmpty else { return false }
             Task { await queue.open(urls) }
             return true
         } isTargeted: { targeted = $0 && !locked }
-        .task(id: ProofKey(url: queue.selection, width: queue.width)) {
+        .task(id: ProofKey(url: queue.selection, width: queue.width,
+                           orientation: queue.selection.map(queue.orientation(of:)) ?? .upright)) {
             raster = nil
             previewError = nil
             guard let url = queue.selection else { return }
             let width = queue.width
+            let orientation = queue.orientation(of: url)
             do {
-                let image = try await Task.detached(priority: .userInitiated) { try Raster.load(url, millimeters: width) }.value
+                let image = try await Task.detached(priority: .userInitiated) {
+                    try Raster.load(url, millimeters: width, orientation: orientation)
+                }.value
                 if !Task.isCancelled { raster = image }
             } catch {
                 if !Task.isCancelled { previewError = error.localizedDescription }
             }
         }
+    }
+
+    private func importPhotos(_ items: [PhotosPickerItem]) async {
+        var urls: [URL] = []
+        var failure: String?
+        for item in items {
+            do {
+                if let photo = try await item.loadTransferable(type: PickedPhoto.self) { urls.append(photo.url) }
+            } catch { failure = error.localizedDescription }
+        }
+        guard !urls.isEmpty else {
+            queue.message = failure ?? "Couldn’t load the selected photos as PNG or JPEG."
+            return
+        }
+        await queue.open(urls)
+        if let failure, queue.message == nil { queue.message = "Some photos couldn’t be added: \(failure)" }
     }
 
     private func batterySymbol(_ percent: Int?) -> String {
@@ -166,6 +214,10 @@ struct Desk: View {
                         .accessibilityLabel(queue.selected.contains(url) ? "Deselect \(url.lastPathComponent)" : "Select \(url.lastPathComponent)")
                     Text(url.lastPathComponent).lineLimit(1)
                     Spacer()
+                    if queue.orientation(of: url) == .rotated {
+                        Image(systemName: "rotate.right").foregroundStyle(.secondary)
+                            .accessibilityLabel("Rotated 90 degrees")
+                    }
                     if queue.unconfirmed == url {
                         Label("Check paper", systemImage: "questionmark.circle").foregroundStyle(.orange)
                     } else if queue.printed.contains(url) {
@@ -178,17 +230,28 @@ struct Desk: View {
 
     private var proof: some View {
         VStack(spacing: 12) {
-            if let raster {
-                Image(decorative: raster.proof, scale: 1).interpolation(.none)
-                    .resizable().aspectRatio(contentMode: .fit)
-                    .shadow(color: .black.opacity(0.16), radius: 8, y: 4)
-                Text("\(queue.width) × \(Int((Double(raster.height) / 12).rounded())) mm")
-                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-            } else if let previewError { Text(previewError) }
-            else if queue.selection != nil { ProgressView("Preparing preview…") }
-            else { Text("Select a sticker") }
-        }.padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
+            VStack(spacing: 12) {
+                if let raster {
+                    Image(decorative: raster.proof, scale: 1).interpolation(.none)
+                        .resizable().aspectRatio(contentMode: .fit)
+                        .shadow(color: .black.opacity(0.16), radius: 8, y: 4)
+                    Text("\(queue.width) × \(Int((Double(raster.height) / 12).rounded())) mm")
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                } else if let previewError { Text(previewError) }
+                else if queue.selection != nil { ProgressView("Preparing preview…") }
+                else { Text("Select a sticker") }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .accessibilityElement(children: .combine).accessibilityLabel("Print preview, \(queue.selection?.lastPathComponent ?? "")")
+            if let url = queue.selection {
+                Picker("Orientation", selection: Binding(get: { queue.orientation(of: url) },
+                                                          set: { queue.setOrientation($0, for: url) })) {
+                    ForEach(StickerOrientation.allCases, id: \.self) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.segmented).frame(maxWidth: 280)
+                .disabled(locked || queue.uncertain)
+            }
+        }.padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var controls: some View {

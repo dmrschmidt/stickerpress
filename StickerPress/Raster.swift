@@ -20,22 +20,36 @@ enum PrintDensity: UInt8, CaseIterable, Sendable {
     }
 }
 
+enum StickerOrientation: String, CaseIterable, Sendable {
+    case upright, rotated
+
+    var title: String {
+        switch self {
+        case .upright: "Upright"
+        case .rotated: "Rotated 90°"
+        }
+    }
+}
+
 struct Raster: Sendable {
     static let width = 576
     let height: Int
     let dots: Data // MSB first, 1 means black
     let proof: CGImage
 
-    static func load(_ url: URL, millimeters: Int) throws -> Raster {
+    static func load(_ url: URL, millimeters: Int, orientation: StickerOrientation = .upright) throws -> Raster {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let w = props[kCGImagePropertyPixelWidth] as? Int,
               let h = props[kCGImagePropertyPixelHeight] as? Int, w > 0, h > 0 else {
             throw PrintIssue("Couldn’t read \(url.lastPathComponent). Check that the file is downloaded and opens as an image.")
         }
-        let rotated = (5...8).contains(props[kCGImagePropertyOrientation] as? Int ?? 1)
+        // EXIF orientations 5–8 swap the stored axes. A quarter turn for printing swaps them again.
+        let exifSwapped = (5...8).contains(props[kCGImagePropertyOrientation] as? Int ?? 1)
+        let turned = orientation == .rotated
+        let swapped = exifSwapped != turned
         let drawWidth = min(width, max(1, millimeters * 12))
-        let drawHeight = max(1, (Double(drawWidth) * Double(rotated ? w : h) / Double(rotated ? h : w)).rounded())
+        let drawHeight = max(1, (Double(drawWidth) * Double(swapped ? w : h) / Double(swapped ? h : w)).rounded())
         guard drawHeight <= 12000 else { throw PrintIssue("This sticker is longer than one metre. Reduce its width or crop the image.") }
         let height = Int(drawHeight)
         let options: [CFString: Any] = [
@@ -54,7 +68,15 @@ struct Raster: Sendable {
         ctx.setFillColor(gray: 1, alpha: 1)
         ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
         ctx.interpolationQuality = .high
-        ctx.draw(image, in: CGRect(x: (width - drawWidth) / 2, y: 0, width: drawWidth, height: height))
+        let area = CGRect(x: (width - drawWidth) / 2, y: 0, width: drawWidth, height: height)
+        if turned {
+            // Turn the artwork 90° clockwise inside the print area.
+            ctx.translateBy(x: area.midX, y: area.midY)
+            ctx.rotate(by: -.pi / 2)
+            ctx.draw(image, in: CGRect(x: -area.height / 2, y: -area.width / 2, width: area.height, height: area.width))
+        } else {
+            ctx.draw(image, in: area)
+        }
         var bytes = [UInt8](repeating: 0, count: width * height / 8)
         for i in 0..<(width * height) {
             if pixels[i] < 150 {
